@@ -21,6 +21,78 @@ def slugify(txt):
     return output.strip(' ').strip('-')
 
 
+def without_fenced_code(content):
+    """Remove closed Showdown fences before checking links in the remaining text."""
+    if '```' not in content:
+        return content
+    lines = content.split('\n')
+    quote = re.compile(r'^ {0,3}>[ \t]?')
+    item = re.compile(r'^( {0,3})(?:[*+-]|[0-9]+\.)[ \t]+')
+
+    def scan(block, start):
+        # Showdown handles column-zero fences before processing containers.
+        delimiters = [i for i, line in enumerate(block) if line.startswith('```')]
+        delimiters = iter(delimiters)
+        for opening in delimiters:
+            closing = next(delimiters, None)
+            # Showdown requires a newline on both sides of the fence body.
+            if closing == opening + 1:
+                closing = next(delimiters, None)
+            if closing is None:
+                break
+            # The closing delimiter consumes three backticks; following prose survives.
+            lines[start + opening:start + closing] = [''] * (closing - opening)
+            lines[start + closing] = ' ' + block[closing][3:]
+            block[opening:closing + 1] = [''] * (closing - opening + 1)
+
+        i = 0
+        while i < len(block):
+            first = block[i]
+            end = i + 1
+            if quote.match(first):
+                nested = [quote.sub('', first, count=1)]
+                while end < len(block) and (quote.match(block[end]) or block[end].strip()):
+                    nested.append(quote.sub('', block[end], count=1))
+                    end += 1
+            else:
+                marker = item.match(first)
+                if not marker:
+                    i += 1
+                    continue
+                nested = [first[marker.end():]]
+                while end < len(block):
+                    line = block[end]
+                    sibling = item.match(line)
+                    if sibling and len(sibling.group(1)) <= len(marker.group(1)):
+                        break
+                    if line and not line.startswith((' ', '\t')) and not block[end - 1].strip():
+                        break
+                    nested.append(re.sub(r'^(?: {1,4}|\t)', '', line, count=1))
+                    end += 1
+            if any('```' in line for line in nested):
+                scan(nested, start + i)
+            i = end
+
+    scan(lines[:], 0)
+    return '\n'.join(lines)
+
+
+class TestFencedExamples(unittest.TestCase):
+    """Check fence handling independently of the documentation corpus."""
+
+    def test_closed_examples(self):
+        link = '[camera](missing-camera.md)'
+        for example in ('> ```md\n> %s\n> ```',
+                        '- outer\n    - inner\n\n        ```md\n        %s\n        ```'):
+            self.assertNotIn(link, without_fenced_code(example % link))
+            self.assertIn(link, without_fenced_code((example % link) + '\n' + link))
+
+    def test_unclosed_examples(self):
+        link = '[camera](missing-camera.md)'
+        for example in ('```md\n%s', '> ```md\n\n%s', '> ```md\n\n%s\n\n> ```'):
+            self.assertIn(link, without_fenced_code(example % link))
+
+
 class TestReferences(unittest.TestCase):
     """Unit test of the references."""
 
@@ -103,7 +175,7 @@ class TestReferences(unittest.TestCase):
             for md_path in book.md_paths:
                 args = {} if sys.version_info[0] < 3 else {'encoding': 'utf-8'}
                 with open(md_path, **args) as f:
-                    content = f.read()
+                    content = without_fenced_code(f.read())
                 for m in re.finditer(r"[^!]\[(.*?)\]\(([^\)]+)\)", content):
                     # remove parameters
                     ref = m.group(2)
